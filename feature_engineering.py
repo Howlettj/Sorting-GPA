@@ -20,7 +20,7 @@ OUT_DIR = "data/processed"
 TARGET = "actual_duration_days"
 ROLLING_WINDOW = 3
 DATE_COLS = ["BasicStartDate", "BasicFinishDate", "ActualStartDate", "ActualFinishDate"]
-CATEGORICAL_COLS = ["CastSize", "Material", "MaterialDescription", "MetalType", "MaterialSpec"]
+CATEGORICAL_COLS = ["CastSize", "Material", "MaterialDescription", "MetalType", "MaterialSpec", "Project"]
 
 # These only exist once an order has actually run - never available for the CURRENT/future
 # order at prediction time. Read only to build the target and shifted history features below,
@@ -121,7 +121,7 @@ def create_features(df: pd.DataFrame) -> pd.DataFrame:
     df["month"] = df["BasicStartDate"].dt.month
     df["quarter"] = df["BasicStartDate"].dt.quarter
 
-    df = pd.get_dummies(df, columns=CATEGORICAL_COLS, drop_first=True)
+    df = pd.get_dummies(df, columns=CATEGORICAL_COLS, drop_first=True, dtype=int)
     return df
 
 
@@ -168,6 +168,13 @@ def time_based_split(df: pd.DataFrame, target: str, drop_cols: list[str]):
     val_end = int(n * 0.85)
 
     feature_cols = [c for c in df.columns if c not in drop_cols + [target]]
+
+    non_numeric = df[feature_cols].select_dtypes(exclude=[np.number]).columns.tolist()
+    if non_numeric:
+        raise ValueError(
+            f"Non-numeric columns reached the scaler: {non_numeric}. "
+            "Add them to CATEGORICAL_COLS (to encode) or to drop_cols (to exclude)."
+        )
 
     train_df, val_df, test_df = df.iloc[:train_end], df.iloc[train_end:val_end], df.iloc[val_end:]
 
