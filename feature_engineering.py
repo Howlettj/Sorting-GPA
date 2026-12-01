@@ -50,6 +50,9 @@ def create_target_column(df: pd.DataFrame) -> pd.DataFrame:
 def load_and_clean(path: str) -> pd.DataFrame:
     df = pd.read_csv(path, parse_dates=DATE_COLS)
     df = df.drop_duplicates(subset="OrderNumber").reset_index(drop=True)
+    # Orders with no ActualStartDate/ActualFinishDate haven't actually run yet (still open or
+    # not started) - there's no target to compute, and they can't be used as history either.
+    df = df.dropna(subset=["ActualStartDate", "ActualFinishDate"]).reset_index(drop=True)
     df["ActualHours"] = df.groupby("MetalType")["ActualHours"].transform(lambda s: s.fillna(s.median()))
     df = create_target_column(df)
     return df.sort_values(["FoundryPattern", "BasicStartDate"]).reset_index(drop=True)
