@@ -1,8 +1,11 @@
-"""Feature engineering for job-duration prediction using each job_id's own run history.
+"""Feature engineering for foundry order duration prediction.
 
-job_id is a RECURRING scheduled job. The key signal is how long previous runs of the
-SAME job_id took (actual_finish - actual_start), so history features are built per
-job_id and shifted by one run to avoid leaking the current/future run's own duration.
+FoundryPattern is a RECURRING mold/pattern. At prediction time (when an order is planned) only
+the Basic (planned) dates and static order attributes are known - ActualStartDate,
+ActualFinishDate, and ActualHours for THIS order don't exist yet. The signal comes from how long
+and how efficiently PREVIOUS orders of the SAME FoundryPattern actually ran, so history features
+are built per FoundryPattern using only prior orders (sorted by BasicStartDate, shifted by one
+order so the current/future order's own actuals never leak in).
 """
 import json
 
@@ -12,82 +15,110 @@ from sklearn.ensemble import RandomForestRegressor
 from sklearn.feature_selection import f_regression
 from sklearn.preprocessing import StandardScaler
 
-RAW_PATH = "data/raw/synthetic_job_runs.csv"
+RAW_PATH = "data/raw/synthetic_foundry_orders.csv"
 OUT_DIR = "data/processed"
 TARGET = "actual_duration_days"
-PRIORITY_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 ROLLING_WINDOW = 3
+DATE_COLS = ["BasicStartDate", "BasicFinishDate", "ActualStartDate", "ActualFinishDate"]
+CATEGORICAL_COLS = ["CastSize", "Material", "MaterialDescription", "MetalType", "MaterialSpec"]
+
+# These only exist once an order has actually run - never available for the CURRENT/future
+# order at prediction time. Read only to build the target and shifted history features below,
+# then dropped before modeling so they can't leak into the current row's own feature vector.
+POST_EXECUTION_COLS = ["ActualStartDate", "ActualFinishDate", "ActualHours"]
+
+# Near-duplicate / highly collinear features (corr > 0.9, per select_features's redundant_pairs
+# diagnostic). Dropped to avoid multicollinearity:
+# - planned_duration_days duplicates EstHours (BasicFinishDate is derived straight from EstHours)
+# - prev_duration / expanding_mean_duration are subsumed by rolling_mean_duration, kept here since
+#   a short rolling window adapts to a pattern's drift faster than an ever-growing expanding mean
+# - prev_actual_hours is subsumed by rolling_mean_actual_hours
+# - quarter is subsumed by month
+REDUNDANT_FEATURES = [
+    "planned_duration_days", "prev_duration", "expanding_mean_duration",
+    "prev_actual_hours", "quarter",
+]
 
 
 def create_target_column(df: pd.DataFrame) -> pd.DataFrame:
-    """Create the prediction target: job duration in days (actual_finish - actual_start)."""
+    """Create the prediction target: order duration in days (ActualFinishDate - ActualStartDate)."""
     df = df.copy()
-    df[TARGET] = (df["actual_finish"] - df["actual_start"]) / pd.Timedelta(days=1)
-    return df.drop(columns=["actual_duration_sec"], errors="ignore")
+    df[TARGET] = (df["ActualFinishDate"] - df["ActualStartDate"]) / pd.Timedelta(days=1)
+    return df
 
 
 def load_and_clean(path: str) -> pd.DataFrame:
-    df = pd.read_csv(path, parse_dates=["actual_start", "actual_finish"])
-    df = df.drop_duplicates(subset="run_id").reset_index(drop=True)
-    df["memory_gb"] = df.groupby("cpu_cores")["memory_gb"].transform(lambda s: s.fillna(s.median()))
+    df = pd.read_csv(path, parse_dates=DATE_COLS)
+    df = df.drop_duplicates(subset="OrderNumber").reset_index(drop=True)
+    df["ActualHours"] = df.groupby("MetalType")["ActualHours"].transform(lambda s: s.fillna(s.median()))
     df = create_target_column(df)
-    return df.sort_values(["job_id", "actual_start"]).reset_index(drop=True)
+    return df.sort_values(["FoundryPattern", "BasicStartDate"]).reset_index(drop=True)
 
 
 def add_history_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Per-FoundryPattern history, using only PRIOR orders (shift(1) in BasicStartDate order)."""
     df = df.copy()
-    grp = df.groupby("job_id")[TARGET]
+    grp_duration = df.groupby("FoundryPattern")[TARGET]
 
-    df["run_sequence_number"] = grp.cumcount()
-    df["prev_duration"] = grp.shift(1)
-    df["rolling_mean_duration"] = grp.transform(
+    df["run_sequence_number"] = grp_duration.cumcount()
+    df["prev_duration"] = grp_duration.shift(1)
+    df["rolling_mean_duration"] = grp_duration.transform(
         lambda s: s.shift(1).rolling(ROLLING_WINDOW, min_periods=1).mean()
     )
-    df["rolling_std_duration"] = grp.transform(
+    df["rolling_std_duration"] = grp_duration.transform(
         lambda s: s.shift(1).rolling(ROLLING_WINDOW, min_periods=2).std()
     )
-    df["expanding_mean_duration"] = grp.transform(lambda s: s.shift(1).expanding().mean())
+    df["expanding_mean_duration"] = grp_duration.transform(lambda s: s.shift(1).expanding().mean())
     df["duration_trend"] = df["prev_duration"] - df["rolling_mean_duration"]
 
-    prev_finish = df.groupby("job_id")["actual_finish"].shift(1)
-    df["time_since_prev_run_days"] = (df["actual_start"] - prev_finish) / pd.Timedelta(days=1)
+    grp_hours = df.groupby("FoundryPattern")["ActualHours"]
+    df["prev_actual_hours"] = grp_hours.shift(1)
+    df["rolling_mean_actual_hours"] = grp_hours.transform(
+        lambda s: s.shift(1).rolling(ROLLING_WINDOW, min_periods=1).mean()
+    )
 
-    # Cold start: a job_id's first run has no history. Fall back to the job_type's
-    # median duration (computed only from rows that already have history, i.e. not
-    # first runs, so the fallback itself doesn't leak a job's own first-run duration).
+    prev_finish = df.groupby("FoundryPattern")["ActualFinishDate"].shift(1)
+    df["time_since_prev_order_days"] = (df["BasicStartDate"] - prev_finish) / pd.Timedelta(days=1)
+
+    start_slip_days = (df["ActualStartDate"] - df["BasicStartDate"]) / pd.Timedelta(days=1)
+    df["prev_start_slip_days"] = start_slip_days.groupby(df["FoundryPattern"]).shift(1)
+
+    # Cold start: a pattern's first order has no history. Fall back to the metal type's median
+    # (computed only from rows that already have history, so the fallback itself can't leak a
+    # pattern's own first-order value).
     has_history = df["run_sequence_number"] > 0
-    job_type_fallback = df.loc[has_history].groupby("job_type")[TARGET].median()
+    duration_fallback = df.loc[has_history].groupby("MetalType")[TARGET].median()
+    hours_fallback = df.loc[has_history].groupby("MetalType")["ActualHours"].median()
 
-    history_cols = ["prev_duration", "rolling_mean_duration", "expanding_mean_duration"]
-    for col in history_cols:
-        fallback = df["job_type"].map(job_type_fallback)
-        df[col] = df[col].fillna(fallback)
+    for col in ["prev_duration", "rolling_mean_duration", "expanding_mean_duration"]:
+        df[col] = df[col].fillna(df["MetalType"].map(duration_fallback))
+    for col in ["prev_actual_hours", "rolling_mean_actual_hours"]:
+        df[col] = df[col].fillna(df["MetalType"].map(hours_fallback))
+
     df["rolling_std_duration"] = df["rolling_std_duration"].fillna(0)
     df["duration_trend"] = df["duration_trend"].fillna(0)
-    df["time_since_prev_run_days"] = df["time_since_prev_run_days"].fillna(-1)
+    df["time_since_prev_order_days"] = df["time_since_prev_order_days"].fillna(-1)
+    df["prev_start_slip_days"] = df["prev_start_slip_days"].fillna(0)
     df["is_first_run"] = (~has_history).astype(int)
 
     return df
 
 
 def create_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Row-level features built only from what's known at planning time (Basic dates, order
+    attributes, EstHours) - never from ActualStartDate/ActualFinishDate/ActualHours."""
     df = df.copy()
-    df["priority_rank"] = df["priority"].map(PRIORITY_ORDER)
-    df["log_size_mb"] = np.log1p(df["size_mb"])
-    df["complexity_score"] = df["log_size_mb"] * (1 + df["dependencies"]) / df["cpu_cores"]
-    df["resource_ratio"] = df["memory_gb"] / df["cpu_cores"]
-    df["dependency_density"] = (df["dependencies"] / df["log_size_mb"].replace(0, np.nan)).fillna(0)
+    df["planned_duration_days"] = (df["BasicFinishDate"] - df["BasicStartDate"]) / pd.Timedelta(days=1)
+    df["log_qty_target"] = np.log1p(df["QtyTarget"])
+    df["log_pour_weight"] = np.log1p(df["PourWeigh"])
+    df["weight_per_unit"] = df["PourWeigh"] / df["QtyTarget"]
 
-    df["day_of_week"] = df["actual_start"].dt.day_of_week
+    df["day_of_week"] = df["BasicStartDate"].dt.day_of_week
     df["is_weekend"] = (df["day_of_week"] >= 5).astype(int)
-    df["month"] = df["actual_start"].dt.month
-    df["hour_of_day"] = df["actual_start"].dt.hour
+    df["month"] = df["BasicStartDate"].dt.month
+    df["quarter"] = df["BasicStartDate"].dt.quarter
 
-    job_type_dummies = pd.get_dummies(df["job_type"], prefix="job_type", drop_first=True)
-    df = pd.concat([df, job_type_dummies], axis=1)
-    for col in job_type_dummies.columns:
-        df[f"{col}_x_priority"] = job_type_dummies[col] * df["priority_rank"]
-
+    df = pd.get_dummies(df, columns=CATEGORICAL_COLS, drop_first=True)
     return df
 
 
@@ -125,10 +156,10 @@ def select_features(df: pd.DataFrame, target: str) -> dict:
 
 
 def time_based_split(df: pd.DataFrame, target: str, drop_cols: list[str]):
-    """Split by actual_start (not randomly): earliest 70% train, next 15% val, last 15%
-    test, so validation mirrors production - predicting a job's NEXT run using only
+    """Split by BasicStartDate (not randomly): earliest 70% train, next 15% val, last 15% test,
+    so validation mirrors production - predicting an order planned for a LATER date using only
     history accumulated up to that point."""
-    df = df.sort_values("actual_start").reset_index(drop=True)
+    df = df.sort_values("BasicStartDate").reset_index(drop=True)
     n = len(df)
     train_end = int(n * 0.70)
     val_end = int(n * 0.85)
@@ -160,7 +191,12 @@ def main():
     df = add_history_features(df)
     df = create_features(df)
 
-    selection = select_features(df, TARGET)
+    drop_cols = [
+        "FoundryPattern", "OrderNumber", "BasicStartDate", "BasicFinishDate",
+    ] + POST_EXECUTION_COLS + REDUNDANT_FEATURES
+
+    model_df = df.drop(columns=drop_cols)
+    selection = select_features(model_df, TARGET)
 
     print("Near-zero-variance features:", selection["near_zero_variance"] or "none")
     print("\nTop correlations with target:\n", selection["corr_with_target"].head(12))
@@ -168,11 +204,9 @@ def main():
     print("\nLowest ANOVA p-values:\n", selection["anova_p_values"].head(12))
     print("\nRedundant feature pairs (|corr| > 0.9):", selection["redundant_pairs"] or "none")
 
-    drop_cols = [
-        "job_id", "run_id", "job_type", "priority", "actual_start", "actual_finish",
-    ] + selection["near_zero_variance"]
-
-    (train, val, test), scaler_params = time_based_split(df, TARGET, drop_cols)
+    (train, val, test), scaler_params = time_based_split(
+        df, TARGET, drop_cols + selection["near_zero_variance"]
+    )
 
     train[0].assign(**{TARGET: train[1]}).to_csv(f"{OUT_DIR}/train.csv", index=False)
     val[0].assign(**{TARGET: val[1]}).to_csv(f"{OUT_DIR}/val.csv", index=False)
